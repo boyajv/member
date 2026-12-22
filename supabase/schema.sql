@@ -4,30 +4,35 @@
 -- ============================================================
 
 -- 0. 工具函数：判断当前用户角色
+-- 用 plpgsql 延迟解析函数体，避免建表前引用 profiles 报错
 create or replace function public.is_admin()
 returns boolean
-language sql
+language plpgsql
 stable
 security definer
 set search_path = public
 as $$
-  select exists (
+begin
+  return exists (
     select 1 from public.profiles
     where id = auth.uid() and role = 'admin'
   );
+end;
 $$;
 
 create or replace function public.is_member()
 returns boolean
-language sql
+language plpgsql
 stable
 security definer
 set search_path = public
 as $$
-  select exists (
+begin
+  return exists (
     select 1 from public.profiles
     where id = auth.uid() and role in ('admin', 'member')
   );
+end;
 $$;
 
 -- 新用户注册时自动建档案（触发器绑定 auth.users）
@@ -65,6 +70,38 @@ create table if not exists public.profiles (
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
+
+-- 唯一成员编号（人类可读，自动生成 BYJ-0001），作为每个用户的稳定标识符
+alter table public.profiles add column if not exists member_code text;
+
+create sequence if not exists public.member_code_seq start 1;
+
+create or replace function public.assign_member_code()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if new.member_code is null or btrim(new.member_code) = '' then
+    new.member_code := 'BYJ-' || lpad(nextval('public.member_code_seq')::text, 4, '0');
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists on_profile_code on public.profiles;
+create trigger on_profile_code
+  before insert on public.profiles
+  for each row execute function public.assign_member_code();
+
+-- 给历史数据补编号
+update public.profiles set member_code = 'BYJ-' || lpad(nextval('public.member_code_seq')::text, 4, '0')
+  where member_code is null or btrim(member_code) = '';
+
+alter table public.profiles alter column member_code set not null;
+drop index if exists profiles_member_code_key;
+create unique index profiles_member_code_key on public.profiles(member_code);
 
 drop trigger if exists on_auth_user_created on auth.users;
 create trigger on_auth_user_created
@@ -302,9 +339,10 @@ create policy "posts_delete" on public.posts for delete to authenticated
   using (author_id = auth.uid() or public.is_admin());
 
 -- ---- points_transactions ----
+-- 家庭成员之间积分流水互相可见（家庭透明）
 drop policy if exists "points_select" on public.points_transactions;
 create policy "points_select" on public.points_transactions for select to authenticated
-  using (user_id = auth.uid() or public.is_admin());
+  using (true);
 drop policy if exists "points_admin_insert" on public.points_transactions;
 create policy "points_admin_insert" on public.points_transactions for insert to authenticated
   with check (public.is_admin());
@@ -401,8 +439,50 @@ create policy "visits_all" on public.visits for all to authenticated
   using (public.is_member()) with check (public.is_member());
 
 -- ============================================================
+-- 14. 成员自助修改昵称（RPC，前端直接调用，走自身 RLS）
+-- ============================================================
+create or replace function public.update_my_profile(p_display_name text)
+returns public.profiles
+language plpgsql
+security invoker
+set search_path = public
+as $$
+declare
+  v_name text := btrim(p_display_name);
+begin
+  if v_name is null or length(v_name) < 1 or length(v_name) > 24 then
+    raise exception '昵称长度需在 1–24 个字符之间';
+  end if;
+  update public.profiles
+     set display_name = v_name, updated_at = now()
+   where id = auth.uid();
+  if not found then
+    raise exception '未找到当前用户的档案';
+  end if;
+  return (select * from public.profiles where id = auth.uid());
+end;
+$$;
+
+revoke all on function public.update_my_profile(text) from public;
+grant execute on function public.update_my_profile(text) to authenticated;
+
+-- ============================================================
+-- 说明：修改账号密码 / 邮箱
+-- ------------------------------------------------------------
+-- 密码属于 Supabase Auth 的核心凭据，不允许也不应该由 SQL 直接改。
+-- 前端用官方 SDK 即可（用户需处于登录态）：
+--   await supabase.auth.updateUser({ password: newPassword })
+--   await supabase.auth.updateUser({ email: newEmail })
+-- 如需「管理员重置他人密码」，走 Supabase 后台 Users 页或 Admin API
+-- （service_role），不要在浏览器里暴露 service_role key。
+-- 每个用户的稳定标识符 = profiles.id（UUID，等于 auth.users.id），
+-- 另有人类可读的 member_code（BYJ-0001），两者都不可由用户自行修改。
+-- ============================================================
+
+-- ============================================================
 -- 完成。下一步：
 -- 1. 在 Authentication > Users 添加 4 位家庭成员
 -- 2. 把爸妈的 profiles.role 改为 'admin'
 -- 3. 在 Supabase 设置里拿到 URL 与 anon key，填入两个仓库的 Secrets
+-- 4. 前端改昵称调用 update_my_profile()；改密码调用 auth.updateUser()
 -- ============================================================
