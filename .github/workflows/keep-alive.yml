@@ -1,0 +1,23 @@
+name: Keep Supabase Alive
+
+# Supabase 免费项目 7 天无数据库活动会暂停。每 2 天打一次轻量查询保活。
+on:
+  schedule:
+    - cron: '0 3 */2 * *'
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping Supabase
+        run: |
+          if [ -z "${{ secrets.SUPABASE_URL }}" ]; then
+            echo "SUPABASE_URL 未配置，跳过。"
+            exit 0
+          fi
+          curl -sS --max-time 20 \
+            -H "apikey: ${{ secrets.SUPABASE_ANON_KEY }}" \
+            -H "Authorization: Bearer ${{ secrets.SUPABASE_ANON_KEY }}" \
+            "${{ secrets.SUPABASE_URL }}/rest/v1/profiles?select=id&limit=1" \
+            && echo "保活请求已发送。" || echo "请求失败，请检查密钥。"
